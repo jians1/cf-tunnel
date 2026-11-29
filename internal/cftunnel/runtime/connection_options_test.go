@@ -3,6 +3,9 @@ package runtime
 import (
 	"bytes"
 	"testing"
+
+	"github.com/cloudflare/cloudflared/tunnelrpc/proto"
+	capnp "zombiezen.com/go/capnproto2"
 )
 
 func TestNewRuntimeConnectionOptionsIncludesConnectorClientID(t *testing.T) {
@@ -20,7 +23,7 @@ func TestNewRuntimeConnectionOptionsIncludesConnectorClientID(t *testing.T) {
 	if options.Client.Version == "" {
 		t.Fatal("expected client version")
 	}
-	if options.Client.Version != "2026.7.3" {
+	if options.Client.Version != "2026.11.2" {
 		t.Fatalf("unexpected client version: %s", options.Client.Version)
 	}
 	if options.Client.Version != runtimeClientVersion {
@@ -28,6 +31,33 @@ func TestNewRuntimeConnectionOptionsIncludesConnectorClientID(t *testing.T) {
 	}
 	if options.Client.Arch == "" {
 		t.Fatal("expected client arch")
+	}
+}
+
+func TestRegistrationDoesNotAdvertiseUnavailableFeatures(t *testing.T) {
+	t.Parallel()
+	snapshot, err := newRuntimeConnectionOptions(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, seg, err := capnp.NewMessage(capnp.SingleSegment(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := proto.NewConnectionOptions(seg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.ConnectionOptions().marshalCapnproto(wire); err != nil {
+		t.Fatal(err)
+	}
+	client, err := wire.Client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	features, err := client.Features()
+	if err != nil || features.Len() != 0 {
+		t.Fatalf("unexpected optional features on the wire: %v, error=%v", features, err)
 	}
 }
 

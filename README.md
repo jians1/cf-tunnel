@@ -550,19 +550,25 @@ dist/cf-tunnel-0.1.0-linux-amd64.manifest.txt
 
 ### 版本与说明
 
-- 版本：[VERSION](VERSION)
+- 项目发布版本：`0.1.0`，由 [VERSION](VERSION) 管理，用于发布标签和产物命名。
+- Cloudflare connector 上报版本：`2026.11.2`，在 [connection_options_runtime.go](internal/cftunnel/runtime/connection_options_runtime.go) 中定义；本次对齐 [cloudflared 2026.11.2](https://github.com/cloudflare/cloudflared/releases/tag/2026.11.2)。
 - 发布说明：[RELEASE_NOTES.md](RELEASE_NOTES.md)
 
-工具链基线：Go `1.26.3`
+这两个版本独立维护。上报版本用于向 Cloudflare 标识 connector；调整它只更新版本标识，不代表已合入对应官方版本的全部功能或修复。上游协议代码、运行时和依赖的升级需要单独审查与验证。
+
+当前已同步 QUIC 协议头完整读取、请求体关闭、注册错误与重试策略、能力声明清理、Quick Tunnel API 响应上限，以及 HTTP/2 并发流设置修复。QUIC 上传会按 `Content-Length` / chunked 元数据恢复请求正文。
+
+工具链基线：Go `1.27.4`；使用标准 quic-go `0.59.1`、`golang.org/x/net` `0.62.0` 和 `golang.org/x/crypto` `0.59.0`。本项目仍只支持显式选择 `http2` / `quic`，未引入自动协议回退或 Quick Tunnel 邮箱认证。
 
 ---
 
 ## 已知限制
 
 - Quick Tunnel 创建可能被 `api.trycloudflare.com` 限流（如 `429` / `1015`），请稍后重试。
+- Quick Tunnel API 创建响应上限为 `1 MiB`；这不限制隧道内的上传或下载大小。
 - 新 `trycloudflare.com` hostname 可能有短暂 DNS / edge 收敛窗口；大流量前建议先用小请求预热。
 - 不实现 Cloudflare 账号登录；只用 CLI 或配置文件。
 - Token 模式**不**拉取远端 ingress；本地 `target` / `routes` 才是转发真相。
 - 默认 `4` 条 HA connection；每条独立连 edge。瞬时故障（如 `EDUPCONN`、edge 断开）会换 edge 并退避重连，进程一般不退出，Quick Tunnel 域名也不会因此更换。
-- 仅当单条连接**连续**重连超过上限（默认 5 次）仍失败时，进程才退出，交给 systemd 等外部管理重启。
+- 可重试故障在单条连接**连续**重连超过上限（默认 5 次）后退出，交给 systemd 等外部管理重启；注册时若服务端明确返回不可重试错误（如凭证被拒绝），则直接退出并保留原因。可重试注册错误会遵守服务端给出的最小等待时间。
 - Edge 地址发现在运行时内部自动完成，无需手动配置。

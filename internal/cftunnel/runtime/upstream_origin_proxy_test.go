@@ -255,7 +255,7 @@ func TestUpstreamOriginProxyProxyTCPReturnsAfterOriginSideClosesWrite(t *testing
 		originDone <- nil
 	}()
 
-	blockedReader := &blockingReader{}
+	blockedReader := &blockingReader{wait: make(chan struct{})}
 	rwa := &observedReadWriteAcker{
 		reader: blockedReader,
 		writer: io.Discard,
@@ -394,9 +394,6 @@ type blockingReader struct {
 }
 
 func (r *blockingReader) Read([]byte) (int, error) {
-	if r.wait == nil {
-		r.wait = make(chan struct{})
-	}
 	<-r.wait
 	return 0, io.EOF
 }
@@ -404,9 +401,6 @@ func (r *blockingReader) Read([]byte) (int, error) {
 func (r *blockingReader) Close() error {
 	if r.closed.Add(1) != 1 {
 		return nil
-	}
-	if r.wait == nil {
-		r.wait = make(chan struct{})
 	}
 	close(r.wait)
 	return nil

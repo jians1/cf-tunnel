@@ -8,9 +8,10 @@ import (
 )
 
 // Cloudflare compares this connector version against cloudflared releases.
-// Keep in step with the latest cloudflared tag so Zero Trust does not nag
-// "update cloudflared" for this lightweight connector.
-const runtimeClientVersion = "2026.7.3"
+// This reported version is independent of the cf-tunnel release version in
+// VERSION; changing it does not update the vendored protocol or runtime code.
+// Reference: https://github.com/cloudflare/cloudflared/releases/tag/2026.11.2
+const runtimeClientVersion = "2026.11.2"
 const runtimeConnectorIDLength = 16
 
 type runtimeConnectionOptionsSnapshot struct {
@@ -45,13 +46,8 @@ func newRuntimeConnectionOptions(connectorID []byte) (*runtimeConnectionOptionsS
 			ClientID: append([]byte(nil), clientID...),
 			Version:  runtimeClientVersion,
 			Arch:     goruntime.GOOS + "_" + goruntime.GOARCH,
-			Features: []string{
-				"allow_remote_config",
-				"serialized_headers",
-				"support_datagram_v2",
-				"support_quic_eof",
-				"management_logs",
-			},
+			// Legacy features no longer need advertising (upstream TUN-10904).
+			// Datagram sessions are disabled, so do not advertise their support.
 		},
 	}, nil
 }

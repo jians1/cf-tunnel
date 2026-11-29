@@ -1,29 +1,50 @@
 package runtime
 
-import "io"
+import (
+	"fmt"
+	"io"
+	"sync/atomic"
+)
 
-type ControlStreamError struct{}
+type ControlStreamError struct{ Cause error }
 
 func (e *ControlStreamError) Error() string {
-	return "control stream encountered a failure while serving"
+	return fmt.Sprintf("control stream encountered a failure while serving: %v", e.Cause)
 }
 
-type StreamListenerError struct{}
+func (e *ControlStreamError) Unwrap() error { return e.Cause }
+
+type StreamListenerError struct{ Cause error }
 
 func (e *StreamListenerError) Error() string {
-	return "accept stream listener encountered a failure while serving"
+	return fmt.Sprintf("accept stream listener encountered a failure while serving: %v", e.Cause)
 }
 
-type DatagramManagerError struct{}
+func (e *StreamListenerError) Unwrap() error { return e.Cause }
+
+type DatagramManagerError struct{ Cause error }
 
 func (e *DatagramManagerError) Error() string {
-	return "datagram manager encountered a failure while serving"
+	return fmt.Sprintf("datagram manager encountered a failure while serving: %v", e.Cause)
 }
 
-type nopCloserReadWriter struct {
+func (e *DatagramManagerError) Unwrap() error { return e.Cause }
+
+type readWriteReadCloser interface {
 	io.ReadWriteCloser
+	CloseRead() error
+}
+
+// Request.Body.Close must unblock Read without closing the response's write
+// side on the same bidirectional QUIC stream.
+type nopCloserReadWriter struct {
+	readWriteReadCloser
+	closed atomic.Bool
 }
 
 func (rw *nopCloserReadWriter) Close() error {
-	return nil
+	if rw.closed.Swap(true) {
+		return nil
+	}
+	return rw.CloseRead()
 }

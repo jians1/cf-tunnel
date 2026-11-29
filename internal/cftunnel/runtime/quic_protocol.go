@@ -174,6 +174,10 @@ func (c runtimeRegistrationServerPogsClient) RegisterConnection(ctx context.Cont
 	if err != nil {
 		return nil, wrapRuntimeRPCError(err)
 	}
+	return decodeRuntimeConnectionResponse(response)
+}
+
+func decodeRuntimeConnectionResponse(response proto.ConnectionResponse) (*runtimeConnectionDetails, error) {
 	result := response.Result()
 	switch result.Which() {
 	case proto.ConnectionResponse_result_Which_error:
@@ -185,11 +189,13 @@ func (c runtimeRegistrationServerPogsClient) RegisterConnection(ctx context.Cont
 		if err != nil {
 			return nil, wrapRuntimeRPCError(err)
 		}
-		err = errors.New(cause)
-		if resultError.ShouldRetry() {
-			err = runtimeRetryErrorAfter(err, time.Duration(resultError.RetryAfter()))
+		return nil, &runtimeRegistrationError{
+			cause: errors.New(cause),
+			// EDUPCONN is specific to this edge; rotating addresses can recover
+			// even when the registration response does not set ShouldRetry.
+			retryable:  resultError.ShouldRetry() || cause == "EDUPCONN",
+			retryAfter: time.Duration(resultError.RetryAfter()),
 		}
-		return nil, err
 	case proto.ConnectionResponse_result_Which_connectionDetails:
 		connDetails, err := result.ConnectionDetails()
 		if err != nil {
@@ -228,21 +234,20 @@ func (c runtimeRegistrationServerPogsClient) Close() error {
 	return c.conn.Close()
 }
 
-type runtimeRetryableError struct {
-	err   error
-	delay time.Duration
+// Only explicit server responses carry retry policy. RPC/transport failures
+// remain retryable because they do not establish that credentials are invalid.
+type runtimeRegistrationError struct {
+	cause      error
+	retryable  bool
+	retryAfter time.Duration
 }
 
-func (e *runtimeRetryableError) Error() string {
-	return e.err.Error()
+func (e *runtimeRegistrationError) Error() string {
+	return e.cause.Error()
 }
 
-func (e *runtimeRetryableError) Unwrap() error {
-	return e.err
-}
-
-func runtimeRetryErrorAfter(err error, delay time.Duration) *runtimeRetryableError {
-	return &runtimeRetryableError{err: err, delay: delay}
+func (e *runtimeRegistrationError) Unwrap() error {
+	return e.cause
 }
 
 type runtimeRPCError struct {

@@ -138,8 +138,10 @@ func writeVersion(stream io.Writer) error {
 
 func readVersion(stream io.Reader) (string, error) {
 	version := make([]byte, protocolVersionLength)
-	_, err := stream.Read(version)
-	return string(version), err
+	if _, err := io.ReadFull(stream, version); err != nil {
+		return "", err
+	}
+	return string(version), nil
 }
 
 func readSignature(stream io.Reader) (protocolSignature, error) {

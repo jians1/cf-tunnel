@@ -31,7 +31,7 @@ func dialQUIC(
 	connIndex uint8,
 	logger *zerolog.Logger,
 	opts quicDialOpts,
-) (quicgo.Connection, error) {
+) (runtimeQUICConnection, error) {
 	udpConn, err := createUDPConnForConnIndex(connIndex, localAddr, edgeAddr, opts, logger)
 	if err != nil {
 		return nil, err
@@ -44,8 +44,8 @@ func dialQUIC(
 	}
 
 	return &wrapCloseableConnQUICConnection{
-		Connection: conn,
-		udpConn:    udpConn,
+		Conn:    conn,
+		udpConn: udpConn,
 	}, nil
 }
 
@@ -89,12 +89,12 @@ func createUDPConnForConnIndex(connIndex uint8, localIP net.IP, edgeIP netip.Add
 }
 
 type wrapCloseableConnQUICConnection struct {
-	quicgo.Connection
+	*quicgo.Conn
 	udpConn *net.UDPConn
 }
 
 func (w *wrapCloseableConnQUICConnection) CloseWithError(errorCode quicgo.ApplicationErrorCode, reason string) error {
-	err := w.Connection.CloseWithError(errorCode, reason)
+	err := w.Conn.CloseWithError(errorCode, reason)
 	_ = w.udpConn.Close()
 	return err
 }

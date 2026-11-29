@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -13,15 +14,25 @@ import (
 
 var quicIdleTimeoutError = quicgo.IdleTimeoutError{}
 
+// Keep the stream operations we use separate from quic-go's concrete Stream
+// type so stream shutdown can be exercised without a network connection.
+type runtimeQUICStream interface {
+	io.ReadWriteCloser
+	CancelRead(quicgo.StreamErrorCode)
+	CancelWrite(quicgo.StreamErrorCode)
+	SetWriteDeadline(time.Time) error
+	SetDeadline(time.Time) error
+}
+
 type runtimeSafeStreamCloser struct {
 	lock         sync.Mutex
-	stream       quicgo.Stream
+	stream       runtimeQUICStream
 	writeTimeout time.Duration
 	log          *zerolog.Logger
 	closing      atomic.Bool
 }
 
-func newRuntimeSafeStreamCloser(stream quicgo.Stream, writeTimeout time.Duration, log *zerolog.Logger) *runtimeSafeStreamCloser {
+func newRuntimeSafeStreamCloser(stream runtimeQUICStream, writeTimeout time.Duration, log *zerolog.Logger) *runtimeSafeStreamCloser {
 	return &runtimeSafeStreamCloser{
 		stream:       stream,
 		writeTimeout: writeTimeout,
@@ -30,7 +41,14 @@ func newRuntimeSafeStreamCloser(stream quicgo.Stream, writeTimeout time.Duration
 }
 
 func (s *runtimeSafeStreamCloser) Read(p []byte) (int, error) {
-	return s.stream.Read(p)
+	n, err := s.stream.Read(p)
+	var streamErr *quicgo.StreamError
+	if errors.As(err, &streamErr) && !streamErr.Remote && streamErr.ErrorCode == 0 {
+		// CloseRead uses CancelRead(0) to unblock a pending read. Report normal
+		// closure so TCP cleanup does not reset the still-draining response.
+		return n, net.ErrClosed
+	}
+	return n, err
 }
 
 func (s *runtimeSafeStreamCloser) Write(p []byte) (int, error) {
@@ -76,6 +94,11 @@ func (s *runtimeSafeStreamCloser) CloseWrite() error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	return s.stream.Close()
+}
+
+func (s *runtimeSafeStreamCloser) CloseRead() error {
+	s.stream.CancelRead(0)
+	return nil
 }
 
 func (s *runtimeSafeStreamCloser) SetDeadline(deadline time.Time) error {

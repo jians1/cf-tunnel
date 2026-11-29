@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"runtime/debug"
@@ -40,8 +41,9 @@ func NewRuntimeHTTP2Connection(
 	log *zerolog.Logger,
 ) *RuntimeHTTP2Connection {
 	return &RuntimeHTTP2Connection{
-		conn:                 conn,
-		server:               &http2.Server{MaxConcurrentStreams: ^uint32(0)},
+		conn: conn,
+		// Go 1.27 treats values above MaxInt32 as invalid and uses 250 instead.
+		server:               &http2.Server{MaxConcurrentStreams: math.MaxInt32},
 		orchestrator:         orchestrator,
 		connOptions:          connOptions,
 		connIndex:            connIndex,

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -22,8 +23,16 @@ const (
 	quicMetadataFlowIDKey = "FlowID"
 )
 
+var errControlStreamComplete = errors.New("control stream completed")
+
+type runtimeQUICConnection interface {
+	OpenStream() (*quic.Stream, error)
+	AcceptStream(context.Context) (*quic.Stream, error)
+	CloseWithError(quic.ApplicationErrorCode, string) error
+}
+
 type RuntimeQUICConnection struct {
-	conn                 quic.Connection
+	conn                 runtimeQUICConnection
 	logger               *zerolog.Logger
 	orchestrator         *UpstreamOrchestrator
 	datagramHandler      noOpSessionManager
@@ -41,7 +50,7 @@ type noOpSessionManager interface {
 }
 
 func NewRuntimeQUICConnection(
-	conn quic.Connection,
+	conn runtimeQUICConnection,
 	orchestrator *UpstreamOrchestrator,
 	datagramHandler noOpSessionManager,
 	controlStreamHandler ControlStreamHandler,
@@ -67,42 +76,51 @@ func NewRuntimeQUICConnection(
 }
 
 func (q *RuntimeQUICConnection) Serve(ctx context.Context) error {
+	defer q.Close()
 	controlStream, err := q.conn.OpenStream()
 	if err != nil {
-		return fmt.Errorf("failed to open a registration control stream: %w", err)
+		return &ControlStreamError{Cause: fmt.Errorf("failed to open a registration control stream: %w", err)}
 	}
 
-	errGroup, ctx := errgroup.WithContext(ctx)
-	defer q.Close()
+	errGroup, groupCtx := errgroup.WithContext(ctx)
 
 	errGroup.Go(func() error {
-		if err := q.controlStreamHandler.ServeControlStream(ctx, controlStream, q.connOptions.ConnectionOptions(), q.orchestrator); err == nil {
-			if q.gracePeriod > 0 {
-				ticker := time.NewTicker(q.gracePeriod)
-				defer ticker.Stop()
-				select {
-				case <-ctx.Done():
-				case <-ticker.C:
-				}
+		if err := q.controlStreamHandler.ServeControlStream(groupCtx, controlStream, q.connOptions.ConnectionOptions(), q.orchestrator); err != nil {
+			return &ControlStreamError{Cause: err}
+		}
+		if q.gracePeriod > 0 {
+			timer := time.NewTimer(q.gracePeriod)
+			defer timer.Stop()
+			select {
+			case <-groupCtx.Done():
+			case <-timer.C:
 			}
 		}
-		return &ControlStreamError{}
+		// Cancel sibling services, then translate this private signal to success.
+		return errControlStreamComplete
 	})
 	errGroup.Go(func() error {
-		err := q.acceptStream(ctx)
-		if err != nil {
-			q.logger.Error().Err(err).Msg("failed to accept incoming stream requests")
+		err := q.acceptStream(groupCtx)
+		if err == nil {
+			err = errors.New("stream listener exited unexpectedly")
 		}
-		return &StreamListenerError{}
+		return &StreamListenerError{Cause: err}
 	})
 	errGroup.Go(func() error {
-		err := q.datagramHandler.Serve(ctx)
-		if err != nil {
-			q.logger.Error().Err(err).Msg("failed to run the datagram handler")
+		err := q.datagramHandler.Serve(groupCtx)
+		if err == nil {
+			err = errors.New("datagram handler exited unexpectedly")
 		}
-		return &DatagramManagerError{}
+		return &DatagramManagerError{Cause: err}
 	})
-	return errGroup.Wait()
+	err = errGroup.Wait()
+	if ctx.Err() != nil {
+		return &ControlStreamError{Cause: ctx.Err()}
+	}
+	if err == errControlStreamComplete {
+		return nil
+	}
+	return err
 }
 
 func (q *RuntimeQUICConnection) Close() {
@@ -122,11 +140,11 @@ func (q *RuntimeQUICConnection) acceptStream(ctx context.Context) error {
 	}
 }
 
-func (q *RuntimeQUICConnection) runStream(quicStream quic.Stream) {
+func (q *RuntimeQUICConnection) runStream(quicStream *quic.Stream) {
 	ctx := quicStream.Context()
 	stream := newRuntimeSafeStreamCloser(quicStream, q.streamWriteTimeout, q.logger)
 	defer stream.Close()
-	noCloseStream := &nopCloserReadWriter{ReadWriteCloser: stream}
+	noCloseStream := &nopCloserReadWriter{readWriteReadCloser: stream}
 	ss := newRuntimeCloudflaredServer(q.handleDataStream, q.datagramHandler, q, q.rpcTimeout)
 	if err := ss.Serve(ctx, noCloseStream); err != nil {
 		quicStream.CancelWrite(0)
@@ -251,8 +269,40 @@ func buildRuntimeHTTPRequest(ctx context.Context, request *runtimeConnectRequest
 			req.Header.Add(strings.TrimPrefix(metadata.Key, quicHTTPHeaderKey+":"), metadata.Val)
 		}
 	}
+	// ReverseProxy interprets ContentLength == 0 as an absent request body.
+	// Populate framing from edge metadata before passing the request to it.
+	if value := req.Header.Get("Content-Length"); value != "" {
+		length, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || length < 0 {
+			return nil, fmt.Errorf("invalid content-length %q", value)
+		}
+		req.ContentLength = length
+	}
+	for _, value := range req.Header.Values("Transfer-Encoding") {
+		for _, encoding := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(encoding), "chunked") {
+				req.ContentLength = -1
+				req.TransferEncoding = []string{"chunked"}
+			}
+		}
+	}
+	if request.Type != runtimeConnectionTypeWebsocket && req.ContentLength == 0 {
+		if err := req.Body.Close(); err != nil {
+			return nil, fmt.Errorf("close bodyless request stream: %w", err)
+		}
+		req.Body = http.NoBody
+	} else if request.Type != runtimeConnectionTypeWebsocket && req.ContentLength > 0 {
+		// HTTP framing ends at Content-Length, even if the peer keeps its QUIC
+		// send side open. Keep Close connected to the original stream.
+		req.Body = &limitedRequestBody{Reader: io.LimitReader(req.Body, req.ContentLength), Closer: req.Body}
+	}
 	if req.Host == "" && req.URL != nil {
 		req.Host = req.URL.Host
 	}
 	return NewTracedRequest(req), nil
+}
+
+type limitedRequestBody struct {
+	io.Reader
+	io.Closer
 }

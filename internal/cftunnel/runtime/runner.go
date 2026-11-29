@@ -266,6 +266,14 @@ func (r *BridgeRunner) runConnectionWithRetry(ctx context.Context, connIndex uin
 		if errors.As(err, &nonRetryable) {
 			return nonRetryable.err
 		}
+		var registrationErr *runtimeRegistrationError
+		var retryAfter time.Duration
+		if errors.As(err, &registrationErr) {
+			if !registrationErr.retryable {
+				return err
+			}
+			retryAfter = registrationErr.retryAfter
+		}
 		if tracker.didConnect() {
 			// A connection that served before dropping resets the budget,
 			// so a long-lived tunnel is not penalized for an old blip.
@@ -282,16 +290,16 @@ func (r *BridgeRunner) runConnectionWithRetry(ctx context.Context, connIndex uin
 			"error", err,
 		)
 		r.rotateEdgeAddress(connIndex)
-		if waitErr := r.waitBackoff(ctx, attempts); waitErr != nil {
+		if waitErr := r.waitBackoff(ctx, attempts, retryAfter); waitErr != nil {
 			return waitErr
 		}
 	}
 }
 
-// waitBackoff sleeps for an exponentially increasing duration capped at
-// backoffCap, returning early if the context is cancelled.
-func (r *BridgeRunner) waitBackoff(ctx context.Context, attempt int) error {
-	delay := r.backoffDuration(attempt)
+// waitBackoff applies local backoff and respects a longer delay requested by
+// the server. Cancellation interrupts either delay.
+func (r *BridgeRunner) waitBackoff(ctx context.Context, attempt int, retryAfter time.Duration) error {
+	delay := max(r.backoffDuration(attempt), retryAfter)
 	if delay <= 0 {
 		return ctx.Err()
 	}

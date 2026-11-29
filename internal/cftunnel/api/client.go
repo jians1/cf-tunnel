@@ -17,6 +17,8 @@ import (
 
 const DefaultQuickService = "https://api.trycloudflare.com"
 
+const maxQuickTunnelResponseSize = 1 << 20 // 1 MiB, matching upstream provisioning.
+
 type Client struct {
 	baseURL       string
 	userAgent     string
@@ -142,9 +144,12 @@ func (c *Client) createQuickTunnelOnce(ctx context.Context) (*QuickTunnelReserva
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxQuickTunnelResponseSize+1))
 	if err != nil {
 		return nil, fmt.Errorf("read quick tunnel response: %w", err)
+	}
+	if len(body) > maxQuickTunnelResponseSize {
+		return nil, fmt.Errorf("quick tunnel response exceeds %d bytes", maxQuickTunnelResponseSize)
 	}
 	if isRateLimited(resp.StatusCode, body) {
 		return nil, &QuickTunnelRateLimitedError{
