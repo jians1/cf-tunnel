@@ -11,7 +11,7 @@ health_listen: ":9090"
 shutdown_timeout: 10s
 
 cf_tunnel:
-  # http2 | quic（配置文件里建议显式写出）
+  # http2 | quic（配置文件中必填）
   edge_protocol: quic
   # HA edge 连接数，默认 4，范围 1–256
   ha_connections: 4

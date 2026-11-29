@@ -1,50 +1,33 @@
 # cf-tunnel
 
-单二进制 Go 工具，用于把本地 HTTP/HTTPS/WebSocket 源站暴露到 Cloudflare：
+轻量 Cloudflare Tunnel 客户端，使用单个 Go 二进制将本地 HTTP、HTTPS 和 WebSocket 服务接入 Cloudflare。项目围绕转发链路、连接稳定性和资源占用进行裁剪与优化。
 
-- **Quick Tunnel**（`trycloudflare.com`，无需账号）
-- **正式 Tunnel Token**（Cloudflare Zero Trust 里已创建的 remote-managed tunnel）
+- **Quick Tunnel**：启动后获得 `*.trycloudflare.com` 临时地址。
+- **Token 隧道**：连接已有的 Cloudflare Tunnel，使用自己的公网域名。
+- **灵活转发**：支持 HTTP/2、QUIC、域名与路径路由，以及一个进程运行多条隧道。
 
-支持 `quic` / `http2` 连接 edge，支持单隧道 CLI、YAML 配置文件，以及多隧道并行。
-
-当前版本：`0.1.0`（见 [VERSION](VERSION)）
-
----
-
-## 目录
-
-- [快速开始](#快速开始)
-- [示例配置](#示例配置)
-- [怎么选启动方式](#怎么选启动方式)
-- [CLI 参数](#cli-参数)
-- [YAML 配置参考](#yaml-配置参考)
-- [常见场景示例](#常见场景示例)
-- [CLI 与 YAML 对照](#cli-与-yaml-对照)
-- [覆盖规则](#覆盖规则)
-- [健康检查与状态接口](#健康检查与状态接口)
-- [客户端 IP 透传](#客户端-ip-透传)
-- [构建与发布](#构建与发布)
-- [已知限制](#已知限制)
-
----
+[快速开始](#快速开始) · [配置与路由](#配置与路由) · [多隧道](#多隧道) · [运行与排障](#运行与排障) · [开发与验证](#开发与验证) · [配置参考](docs/configuration.md)
 
 ## 快速开始
 
-### 1. 构建
+### 构建
+
+在仓库目录执行，Go 版本以 [go.mod](go.mod) 为准，当前为 **1.27.4**：
 
 ```bash
 go build -buildvcs=false -o cf-tunnel ./cmd/app
+./cf-tunnel --help
 ```
 
-### 2. 最简 CLI（Quick Tunnel）
+### 启动 Quick Tunnel
 
-把本机 `8080` 暴露出去：
+假设本地服务监听在 `127.0.0.1:8080`：
 
 ```bash
 ./cf-tunnel --cf-tunnel-target=http://127.0.0.1:8080
 ```
 
-默认使用 `http2`。想用 `quic`：
+启动日志会输出公网 URL。默认通过 `http2` 连接 Cloudflare，使用 QUIC 时加上 `--cf-edge-protocol=quic`：
 
 ```bash
 ./cf-tunnel \
@@ -52,531 +35,225 @@ go build -buildvcs=false -o cf-tunnel ./cmd/app
   --cf-tunnel-target=http://127.0.0.1:8080
 ```
 
-启动后日志里会出现 `*.trycloudflare.com` 公网 URL。
-
-### 3. 最简配置文件
-
-可直接使用仓库示例：
+源站地址支持 `http://`、`https://`、`ws://` 和 `wss://`。例如 WebSocket 服务：
 
 ```bash
-./cf-tunnel --config=./examples/quick-tunnel.yaml
+./cf-tunnel --cf-tunnel-target=ws://127.0.0.1:10000
 ```
 
-或自建 `config.yaml`：
+### 连接已有隧道
+
+准备好 Cloudflare 管理的隧道 Token，并在 Cloudflare 侧将公网域名关联到该隧道：
+
+```bash
+export CF_TUNNEL_TOKEN='替换为你的隧道 Token'
+./cf-tunnel --cf-tunnel-target=http://127.0.0.1:8080
+```
+
+Token 用于注册隧道；本地的 `target` 和 `routes` 决定请求转发到哪个源站。纯 CLI 启动时，也可用 `--cf-tunnel-token` 指定 Token。
+
+## 配置与路由
+
+长期运行或管理多个后端时，使用 YAML 更方便。将以下内容保存为 `config.yaml`：
 
 ```yaml
+log_level: info
+health_listen: "127.0.0.1:9090"
+
 cf_tunnel:
   edge_protocol: quic
   target: http://127.0.0.1:8080
+  routes:
+    - path: /api/*
+      target: http://127.0.0.1:9001
+      strip_path_prefix: true
+    - path: /ws/*
+      target: ws://127.0.0.1:10000
 ```
 
 ```bash
 ./cf-tunnel --config=./config.yaml
 ```
 
----
+这份配置将 `/api/users?x=1` 转发到 `9001` 的 `/users?x=1`，将 `/ws` 及其子路径转发到 WebSocket 后端，其余请求转发到 `8080`。
 
-## 示例配置
+**配置文件中的 `cf_tunnel` 会整块替换命令行隧道参数。** 请在文件中填写 `edge_protocol` 和 `target`；使用已有隧道时，同时填写 `tunnel_token`。字段、默认值和覆盖规则见[配置参考](docs/configuration.md)。
 
-仓库 [`examples/`](examples/) 目录提供可直接改的模板：
+### 按域名分流
 
-| 文件 | 场景 |
-|------|------|
-| [examples/quick-tunnel.yaml](examples/quick-tunnel.yaml) | 单隧道 Quick Tunnel（最常用） |
-| [examples/token-with-routes.yaml](examples/token-with-routes.yaml) | 正式 token + 多 hostname / 路径路由 |
-| [examples/multi-tunnel.yaml](examples/multi-tunnel.yaml) | 进程内并行多条隧道 |
-
-```bash
-# Quick Tunnel
-./cf-tunnel --config=./examples/quick-tunnel.yaml
-
-# 正式 token（先改文件里的 tunnel_token，并建议 chmod 600）
-chmod 600 ./examples/token-with-routes.yaml
-./cf-tunnel --config=./examples/token-with-routes.yaml
-
-# 多隧道
-./cf-tunnel --config=./examples/multi-tunnel.yaml
-```
-
-完整字段说明见下方 [YAML 配置参考](#yaml-配置参考)。
-
----
-
-## 怎么选启动方式
-
-| 场景 | 推荐方式 |
-|------|----------|
-| 临时暴露一个本地端口 | CLI：`--cf-tunnel-target` |
-| 长期跑、参数较多 | 配置文件：根级 `cf_tunnel` |
-| 已有 Cloudflare 正式隧道 | `tunnel_token` + 本地 `target`/`routes` |
-| 一台机器跑多条隧道 | 配置文件：`tunnels` 列表 |
-| 一个 token 上多个公网域名 | 一条隧道 + 带 `host` 的 `routes` |
-
-要点：
-
-- **没有 token** → 走 Quick Tunnel API 申请临时域名
-- **有 token** → 跳过 Quick Tunnel，使用 Zero Trust 里的正式隧道
-- **Token 模式不会下载 Cloudflare 远端 ingress**；本地转发只认本项目的 `target` 和 `routes`
-
----
-
-## CLI 参数
-
-### 用法
-
-```bash
-cf-tunnel --cf-tunnel-target=<url> [options]
-cf-tunnel --config=<config.yaml>
-```
-
-### 必填
-
-| 参数 | 说明 |
-|------|------|
-| `--cf-tunnel-target=<url>` | 默认源站。未使用 `--config` 时必填 |
-
-源站 URL 需带 scheme 和 host，例如：
-
-- `http://127.0.0.1:8080`
-- `https://127.0.0.1:8443`
-- `ws://127.0.0.1:10000`
-- `wss://127.0.0.1:10000`
-
-### 可选
-
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--config=<path>` | 空 | YAML 配置文件（`.yaml` / `.yml`） |
-| `--cf-edge-protocol=http2\|quic` | `http2` | Cloudflare edge 传输协议 |
-| `--cf-ha-connections=<n>` | `4` | HA edge 连接数，范围 `1`–`256` |
-| `--cf-tunnel-token=<token>` | 环境变量 `CF_TUNNEL_TOKEN` | 正式 remote-managed tunnel token |
-| `--cf-origin-server-name=<name>` | 空 | 默认源站 TLS SNI（也可用作回源 Host 覆盖） |
-| `--cf-origin-insecure-skip-verify` | `false` | 默认源站跳过 TLS 证书校验 |
-| `--cf-pass-host-header` | `false` | 回源时保留入站 `Host`（类似 nginx `proxy_set_header Host $host`） |
-| `--cf-route=...` | 无 | 可重复；路径路由，见下方格式 |
-| `--log-level=debug\|info\|warn\|error` | `info` | 日志级别 |
-| `--log-format=text\|json` | `text` | 日志格式 |
-| `--health-listen=<addr>` | `:9090` | 健康检查监听；设为空可关闭 |
-| `--shutdown-timeout=<duration>` | `10s` | 优雅关闭超时 |
-
-### `--cf-route` 格式
-
-```text
---cf-route=/path=url[,host=<hostname>][,strip_path_prefix=true|false][,origin_server_name=<name>][,origin_insecure_skip_verify=true|false][,pass_host_header=true|false]
-```
-
-示例：
-
-```bash
-./cf-tunnel \
-  --cf-edge-protocol=quic \
-  --cf-tunnel-target=http://127.0.0.1:8080 \
-  --cf-pass-host-header \
-  --cf-route=/api/*=http://127.0.0.1:9001,strip_path_prefix=true \
-  --cf-route=/ws/*=ws://127.0.0.1:10000 \
-  --cf-route=/secure/*=https://127.0.0.1:9443,origin_server_name=secure.internal
-```
-
-说明：
-
-- 路径支持精确匹配（`/health`）和前缀匹配（`/api/*`）
-- `--cf-origin-server-name` / `--cf-origin-insecure-skip-verify` **只作用于默认** `--cf-tunnel-target`
-- 每个 route 可单独写 TLS / `pass_host_header` 选项；目标 URL 本身含逗号时，请把选项放在最后
-- 未写 route TLS 选项时：用 URL 的 host 作 SNI，并开启证书校验
-- `strip_path_prefix=true`：转发前去掉匹配前缀，例如 `/api/users?x=1` → `/users?x=1`（默认 `false`）
-- `host=<公网 hostname>`：同一 connector 服务多个公网域名时使用（**仅分流匹配**，不会改回源 `Host`）
-- `pass_host_header=true`：回源 `Host` 使用入站公网 Host；未设置时继承隧道级 `--cf-pass-host-header`
-
-回源 Host 优先级（每个后端独立）：
-
-1. `pass_host_header=true` → 入站 `Host`
-2. 否则若设置了 `origin_server_name` → 该值
-3. 否则 → `target` URL 的 host（如 `127.0.0.1:8080`）
-
-转发头（始终设置）：
-
-- `X-Forwarded-Host`：入站公网 Host
-- `X-Forwarded-Proto`：固定 `https`（流量经 Cloudflare HTTPS edge 进入；便于本地服务拼 `https` / `wss` URL）
-
-命名约定：
-
-- CLI：`kebab-case`（如 `--cf-pass-host-header`）
-- YAML：`snake_case`（如 `pass_host_header`）
-- route 子选项使用完整键名：`strip_path_prefix`、`origin_server_name`、`origin_insecure_skip_verify`、`pass_host_header`（不接受旧缩写）
-
----
-
-## YAML 配置参考
-
-配置文件必须是 YAML（`.yaml` / `.yml`），字段使用 `snake_case`。  
-JSON、以及 `CFTunnel` / `EdgeProtocol` 这类 Go 风格字段名会被拒绝。
-
-### 顶层字段
-
-| 字段 | 类型 | 默认值 | 必填 | 说明 |
-|------|------|--------|------|------|
-| `log_level` | string | `info` | 否 | `debug` / `info` / `warn` / `error` |
-| `log_format` | string | `text` | 否 | `text` / `json` |
-| `health_listen` | string | `:9090` | 否 | 健康检查监听地址 |
-| `shutdown_timeout` | duration | `10s` | 否 | 如 `10s`、`1m` |
-| `cf_tunnel` | object | — | 二选一* | 单隧道配置 |
-| `tunnels` | list | — | 二选一* | 多隧道列表；非空则进入多隧道模式 |
-
-\* 使用 `--config` 时，最终仍须能解析出有效隧道：根级 `cf_tunnel`，或非空 `tunnels`。每条隧道都必须有 `target`。
-
-### `cf_tunnel` / `tunnels[].cf_tunnel` 字段
-
-| 字段 | 类型 | 默认值 | 必填 | 说明 |
-|------|------|--------|------|------|
-| `target` | string | — | **是** | 默认源站 URL |
-| `edge_protocol` | string | `http2` | 否 | `http2` 或 `quic` |
-| `ha_connections` | int | `4` | 否 | `1`–`256` |
-| `tunnel_token` | string | 空 | 否 | 正式隧道 token；省略则走 Quick Tunnel |
-| `origin_server_name` | string | 空 | 否 | 默认源站 TLS SNI（也可覆盖回源 Host） |
-| `origin_insecure_skip_verify` | bool | `false` | 否 | 默认源站跳过证书校验 |
-| `pass_host_header` | bool | `false` | 否 | 回源时保留入站 `Host`；本地服务用 Host 拼外链/WS 时建议开启 |
-| `routes` | list | 空 | 否 | 路径/主机路由 |
-| `quick_service` | string | `https://api.trycloudflare.com` | 否 | Quick Tunnel API；一般不用改 |
-
-### `tunnels[]` 字段
-
-| 字段 | 类型 | 默认值 | 必填 | 说明 |
-|------|------|--------|------|------|
-| `name` | string | — | **是** | 隧道名称，全局唯一 |
-| `cf_tunnel` | object | — | **是** | 同上表 |
-
-### `routes[]` 字段
-
-| 字段 | 类型 | 默认值 | 必填 | 说明 |
-|------|------|--------|------|------|
-| `path` | string | — | **是** | 如 `/health` 或 `/api/*` |
-| `target` | string | — | **是** | 该路由源站 URL |
-| `host` | string | 空 | 否 | 公网 hostname；省略则任意 host 都可匹配该 path |
-| `strip_path_prefix` | bool | `false` | 否 | 转发前去掉路径前缀 |
-| `origin_server_name` | string | 空 | 否 | 该路由 TLS SNI / 回源 Host 覆盖 |
-| `origin_insecure_skip_verify` | bool | 未设置 | 否 | 该路由是否跳过证书校验 |
-| `pass_host_header` | bool | 继承隧道级 | 否 | 该路由是否透传入站 Host；未写则继承 `cf_tunnel.pass_host_header` |
-
-路由匹配注意：
-
-- 未设置 `host` 的 route 是任意 hostname 上的路径 fallback
-- 同一 `host + path` 不可重复
-- 前缀通配只允许尾部 `/*` 形式
-- `host` **只用于匹配**，不会自动写成回源 `Host`；需要透传时用 `pass_host_header`
-
-### Token 安全
-
-若把 `tunnel_token` 写进 YAML，请限制文件权限，例如：
-
-```bash
-chmod 600 config.yaml
-```
-
----
-
-## 常见场景示例
-
-### Quick Tunnel（CLI）
-
-```bash
-./cf-tunnel \
-  --cf-edge-protocol=quic \
-  --cf-tunnel-target=http://127.0.0.1:8080
-```
-
-WebSocket 源站（如 VLESS over WS）：
-
-```bash
-./cf-tunnel \
-  --cf-edge-protocol=quic \
-  --cf-tunnel-target=ws://127.0.0.1:10000
-```
-
-### 正式 Tunnel Token（CLI）
-
-```bash
-export CF_TUNNEL_TOKEN='...'
-./cf-tunnel \
-  --cf-edge-protocol=quic \
-  --cf-tunnel-target=http://127.0.0.1:8080
-```
-
-或：
-
-```bash
-./cf-tunnel \
-  --cf-tunnel-token='...' \
-  --cf-edge-protocol=quic \
-  --cf-tunnel-target=http://127.0.0.1:8080
-```
-
-### 单隧道配置文件
-
-完整模板见 [examples/quick-tunnel.yaml](examples/quick-tunnel.yaml)。
-
-```yaml
-log_level: info
-health_listen: ":9090"
-shutdown_timeout: 10s
-
-cf_tunnel:
-  edge_protocol: quic
-  ha_connections: 4
-  target: http://127.0.0.1:8080
-```
-
-```bash
-./cf-tunnel --config=./examples/quick-tunnel.yaml
-```
-
-### Token + 多 hostname 路由
-
-一个 Cloudflare Tunnel token，本地按公网域名拆到不同后端。完整模板见 [examples/token-with-routes.yaml](examples/token-with-routes.yaml)。
+在路由中增加 `host`，即可让同一条隧道服务多个公网域名：
 
 ```yaml
 cf_tunnel:
-  tunnel_token: "..."
+  tunnel_token: "REPLACE_WITH_YOUR_TUNNEL_TOKEN"
   edge_protocol: quic
-  ha_connections: 4
   target: http://127.0.0.1:8080
   routes:
     - host: api.example.com
-      path: /api/*
+      path: /
       target: http://127.0.0.1:9001
-      strip_path_prefix: true
     - host: ws.example.com
-      path: /ws/*
+      path: /
       target: ws://127.0.0.1:10000
 ```
 
-Cloudflare 侧把各 hostname 指到该 tunnel connector；本进程只按本地 `routes` 转发。
+将两个公网域名关联到同一条 Cloudflare Tunnel 后，它们分别转发到 `9001` 和 `10000`。含 Token 的配置文件可用 `chmod 600 config.yaml` 限制读取权限。
 
-### 多隧道配置文件
+### 路由规则
 
-完整模板见 [examples/multi-tunnel.yaml](examples/multi-tunnel.yaml)。
+| `path` | 匹配范围 |
+| --- | --- |
+| `/health` | 精确路径 `/health` |
+| `/api/*` | `/api` 及其子路径，如 `/api/users` |
+| `/` | 当前域名范围内的兜底路由 |
+
+匹配顺序为：指定 `host` 的规则优先，其次是通用规则；各组内按**精确路径 → 最长前缀 → `/` 兜底**选择。最终未命中的请求使用隧道的 `target`。
+
+`strip_path_prefix: true` 会在回源前移除匹配的路径前缀，保留查询参数。CLI 同样支持重复指定路由：
+
+```bash
+./cf-tunnel \
+  --cf-tunnel-target=http://127.0.0.1:8080 \
+  --cf-route='/api/*=http://127.0.0.1:9001,strip_path_prefix=true' \
+  --cf-route='/ws/*=ws://127.0.0.1:10000'
+```
+
+### 回源 Host、TLS 与转发头
+
+路由的 `host` 用于选择后端。实际回源 `Host` 按以下顺序确定：
+
+1. `pass_host_header: true`：使用入站请求的 Host。
+2. 设置了 `origin_server_name`：使用该名称。
+3. 其余情况：使用目标 URL 的 host，包括端口。
+
+`origin_server_name` 同时用于 HTTPS/WSS 的 TLS SNI 和证书名称校验。默认源站的 TLS 设置写在 `cf_tunnel` 下，各路由的 TLS 设置写在对应 `routes[]` 内；路由的 `pass_host_header` 默认继承隧道级设置。
+
+回源时，`X-Forwarded-Host` 记录入站 Host，`X-Forwarded-Proto` 设置为 `https`。普通 HTTP 请求还会从 `CF-Connecting-IP`、`X-Forwarded-For`、`X-Real-IP` 依次提取有效的客户端 IP，并规范化这三个转发头。
+
+可直接修改仓库模板：
+
+| 模板 | 用途 |
+| --- | --- |
+| [quick-tunnel.yaml](examples/quick-tunnel.yaml) | 单条 Quick Tunnel |
+| [token-with-routes.yaml](examples/token-with-routes.yaml) | Token、域名与路径路由、独立 TLS 设置 |
+| [multi-tunnel.yaml](examples/multi-tunnel.yaml) | 多条隧道 |
+
+## 多隧道
+
+使用顶层 `tunnels` 列表，每条隧道设置唯一名称和独立的 `cf_tunnel`。将以下内容保存为 `multi.yaml`：
 
 ```yaml
-health_listen: ":9090"
-shutdown_timeout: 10s
+health_listen: "127.0.0.1:9090"
 
 tunnels:
-  - name: alpha
+  - name: web
     cf_tunnel:
       edge_protocol: quic
-      ha_connections: 4
       target: http://127.0.0.1:8081
 
-  - name: beta
+  - name: websocket
     cf_tunnel:
-      tunnel_token: "..."
       edge_protocol: http2
-      ha_connections: 4
       target: ws://127.0.0.1:10000
-      routes:
-        - host: test.example.com
-          path: /ws/*
-          target: ws://127.0.0.1:10000
 ```
 
 ```bash
-./cf-tunnel --config=./examples/multi-tunnel.yaml
+./cf-tunnel --config=./multi.yaml
 ```
 
----
+运行后会创建两条 Quick Tunnel。需要使用已有隧道时，在对应的 `cf_tunnel` 中填写 `tunnel_token`。
 
-## CLI 与 YAML 对照
+多隧道共用日志、健康检查和进程生命周期，隧道之间按 5 秒间隔启动。一条隧道最终失败时，进程会停止其余隧道并返回错误；需要独立重启策略时，可分别运行进程。
 
-| CLI | YAML | 作用域 |
-|-----|------|--------|
-| `--log-level` | `log_level` | 全局 |
-| `--log-format` | `log_format` | 全局 |
-| `--health-listen` | `health_listen` | 全局 |
-| `--shutdown-timeout` | `shutdown_timeout` | 全局 |
-| `--cf-tunnel-target` | `cf_tunnel.target` | 单隧道 |
-| `--cf-edge-protocol` | `cf_tunnel.edge_protocol` | 单隧道 |
-| `--cf-ha-connections` | `cf_tunnel.ha_connections` | 单隧道 |
-| `--cf-tunnel-token` / `CF_TUNNEL_TOKEN` | `cf_tunnel.tunnel_token` | 单隧道 |
-| `--cf-origin-server-name` | `cf_tunnel.origin_server_name` | 单隧道 |
-| `--cf-origin-insecure-skip-verify` | `cf_tunnel.origin_insecure_skip_verify` | 单隧道 |
-| `--cf-pass-host-header` | `cf_tunnel.pass_host_header` | 单隧道 |
-| `--cf-route=...` | `cf_tunnel.routes[]` | 单隧道 |
-| （无直接 CLI） | `cf_tunnel.quick_service` | 单隧道 |
-| （无直接 CLI） | `tunnels[].name` / `tunnels[].cf_tunnel` | 多隧道 |
+## 运行与排障
 
-多隧道只能通过配置文件的 `tunnels` 列表启用。
+### 状态接口
 
----
+健康服务默认监听 `:9090`。可通过 `health_listen: "127.0.0.1:9090"` 绑定本机，或通过 `health_listen: ""` 关闭；对应 CLI 参数为 `--health-listen`。
 
-## 覆盖规则
-
-1. 解析顺序：**先 CLI，再 `--config`**。
-2. 配置文件含 `cf_tunnel` 时：**整块替换**单隧道相关 CLI 字段（不是逐字段 merge）。
-3. 配置文件含**非空** `tunnels` 时：进入多隧道模式，单隧道 CLI 的 `--cf-*` **不再使用**。
-4. 全局项（`log_level`、`log_format`、`health_listen`、`shutdown_timeout`）在配置文件写了对应字段时会被覆盖。
-5. 不使用 `--config` 时，行为与纯 CLI 一致。
-
----
-
-## 健康检查与状态接口
-
-当 `health_listen` / `--health-listen` 非空时提供：
-
-| 路径 | 含义 |
-|------|------|
-| `GET /live` | 进程存活；服务在跑即 `200` |
-| `GET /ready` | 隧道就绪；**所有**已配置隧道完成 edge registration 才 `200`，否则 `503` |
-| `GET /status` | 结构化 JSON 状态（含 Quick Tunnel URL 等） |
-
-`/ready` 文本摘要示例：
-
-```text
-mode=single total=1 ready=0 failed=0 details=[cftunnel:starting]
-mode=multi total=2 ready=2 failed=0 details=[alpha:ready,beta:ready]
-```
-
-`/status` 单隧道示例：
-
-```json
-{
-  "mode": "single",
-  "ready": true,
-  "summary": "mode=single total=1 ready=1 failed=0 details=[cftunnel:ready]",
-  "tunnel": {
-    "name": "cftunnel",
-    "status": "ready",
-    "quick_tunnel": true,
-    "quick_tunnel_url": "https://demo.trycloudflare.com",
-    "hostname": "demo.trycloudflare.com",
-    "protocol": "quic",
-    "origin_url": "http://127.0.0.1:8080"
-  }
-}
-```
+| 接口 | 返回内容 |
+| --- | --- |
+| `GET /live` | 健康服务运行时返回 `200` |
+| `GET /ready` | 所有隧道状态均为 `ready` 时返回 `200`，其余为 `503` |
+| `GET /status` | JSON 状态，包括隧道名、协议、源站和 Quick Tunnel URL |
 
 ```bash
+curl -fsS http://127.0.0.1:9090/ready
 curl -fsS http://127.0.0.1:9090/status
+
+# 单隧道的临时公网地址
 curl -fsS http://127.0.0.1:9090/status | jq -r '.tunnel.quick_tunnel_url'
+
+# 多隧道的名称、状态与临时公网地址
+curl -fsS http://127.0.0.1:9090/status \
+  | jq -r '.tunnels[] | [.name, .status, .quick_tunnel_url] | @tsv'
 ```
 
-隧道状态包括：`pending`、`starting`、`ready`、`failed`、`stopped`、`exited` 等。若运行时未接入 readiness provider，`/ready` 会返回 `503`，避免误报健康。
+就绪状态反映隧道注册进度；源站可用性可通过公网 URL 发起实际请求验证。
 
----
+### 连接与资源
 
-## 客户端 IP 透传
+每条隧道默认建立 **4 条 HA edge 连接**，由 `ha_connections` 或 `--cf-ha-connections` 调整，范围为 `1`–`256`。资源受限时可评估较少连接数，同时考虑连接冗余。
 
-后端若要读真实客户端 IP，应信任转发头，而不是 socket `remote_addr`。
+已运行连接发生可重试故障时，会更换 edge 地址并退避重连，继续使用当前隧道。单条连接连续重试超过默认 5 次，或注册收到明确的不可重试错误时，错误会向上传递并停止进程。长期运行可交由 systemd 等进程管理器重启。
 
-代理会向 HTTP/HTTPS/WebSocket 源站透传并规范化：
+日志级别通过 `log_level` / `--log-level` 设置；排障使用 `debug`，日志采集可设置 `log_format: json`。收到退出信号后开始关闭，默认等待上限为 `10s`，由 `shutdown_timeout` 控制。
 
-- `CF-Connecting-IP`
-- `X-Real-IP`
-- `X-Forwarded-For`
+### 常见问题
 
-取值优先级：
+| 现象 | 检查方向 |
+| --- | --- |
+| 创建 Quick Tunnel 返回 `429` / `1015` | API 限流，稍后重试；反复重启会再次申请隧道 |
+| 刚获得的临时地址访问失败 | 等待域名解析和 edge 生效，再发起小请求验证 |
+| Token 隧道未连接 | 检查 Token、网络及注册错误日志；YAML 模式将 Token 写入对应 `cf_tunnel` |
+| 路由落到默认源站 | 检查公网 Host、路径及路由优先级 |
+| HTTPS/WSS 回源证书错误 | 检查证书信任链与 `origin_server_name` 是否匹配 |
+| 应用生成的外链或 WebSocket 地址不正确 | 检查 `pass_host_header` 和后端对转发头的处理 |
 
-1. `CF-Connecting-IP`
-2. `X-Forwarded-For` 中第一个有效客户端 IP
-3. `X-Real-IP`
+## 开发与验证
 
-不会把本地代理地址伪造成客户端 IP，也不会改写 backend 的 `remote_addr`。
-
----
-
-## 构建与发布
-
-### 本地构建
+### 测试与构建
 
 ```bash
-go build -buildvcs=false -o cf-tunnel ./cmd/app
+./scripts/ci.sh           # 全量测试并构建 linux/amd64
+
+go test -race ./...       # 竞态检查
+go vet ./...              # 静态检查
+
+GOARCH=arm64 ./scripts/build-release.sh
 ```
 
-### 发布构建
+发布构建使用 `CGO_ENABLED=0`、`-trimpath` 和 `-ldflags="-s -w"`，产物位于 `dist/`，包含二进制、SHA-256 校验文件和构建清单。文件名采用 `cf-tunnel-<VERSION>-<GOOS>-<GOARCH>`。
+
+### 分配基准
 
 ```bash
-./scripts/build-release.sh
+go test ./internal/cftunnel/origin -run '^$' \
+  -bench BenchmarkProxyHTTPResponseCopy -benchmem -count=3
 ```
 
-等价于精简参数：
+基准使用 1 KiB 和 256 KiB 的内存响应，比较 HTTP 转发的 `B/op`、`allocs/op` 和耗时。实际吞吐、CPU 和 RSS 则结合网络压测评估。
 
-```text
-CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w"
-```
+### 端到端验证
 
-默认产物：
-
-```text
-dist/cf-tunnel-0.1.0-linux-amd64
-dist/cf-tunnel-0.1.0-linux-amd64.sha256
-dist/cf-tunnel-0.1.0-linux-amd64.manifest.txt
-```
-
-### 本地验收
-
-```bash
-./scripts/ci.sh
-```
-
-会执行：
-
-1. `go test ./...`
-2. 精简 release 二进制输出到 `dist/`
-
-项目当前不提供 Docker 镜像。
-
-HTTP 响应复制的分配基准（1 KiB / 256 KiB 响应）：
-
-```bash
-go test ./internal/cftunnel/origin -run '^$' -bench BenchmarkProxyHTTPResponseCopy -benchmem -count=3
-```
-
-该基准使用内存中的源站响应，便于比较缓冲区复用带来的 `B/op` 变化；结果不代表隧道网络吞吐或进程 RSS。缓冲池按需分配，并允许 GC 回收闲置缓冲区。
-
-### 端到端脚本（可选）
-
-回源 Host / 转发头烟测（真实 Quick Tunnel，无需 `sing-box`）：
-
-```bash
-./scripts/e2e/run_pass_host_header_smoke.sh
-```
-
-配置文件单/多隧道冒烟：
+| 脚本 | 验证内容 | 额外条件 |
+| --- | --- | --- |
+| [run_configfile_smoke.sh](scripts/e2e/run_configfile_smoke.sh) | 单/多隧道配置和 HTTP 转发 | 可创建真实 Quick Tunnel |
+| [run_pass_host_header_smoke.sh](scripts/e2e/run_pass_host_header_smoke.sh) | 回源 Host 与转发头 | 可创建真实 Quick Tunnel |
+| [run_trycloudflare_ab.sh](scripts/e2e/run_trycloudflare_ab.sh) | HTTP/2 与 QUIC 吞吐、RSS | Quick Tunnel、`sing-box` |
+| [run_trycloudflare_stability_5m.sh](scripts/e2e/run_trycloudflare_stability_5m.sh) | 连续探测与下载稳定性 | Quick Tunnel、`sing-box` |
 
 ```bash
 ./scripts/e2e/run_configfile_smoke.sh
-```
-
-吞吐 A/B（需本地 `sing-box`）：
-
-```bash
+./scripts/e2e/run_pass_host_header_smoke.sh
 ./scripts/e2e/run_trycloudflare_ab.sh http2 1
 ./scripts/e2e/run_trycloudflare_ab.sh quic 1
-./scripts/e2e/run_trycloudflare_ab_3rounds.sh
 ```
 
-- `sing-box`：`SING_BOX_BIN` 或 `/root/.local/bin/sing-box`
-- 临时目录：`${TMPDIR:-/tmp}/cfqt-e2e/`（Host 烟测用 `/tmp/cfqt-pass-host-smoke`）
+`sing-box` 路径通过 `SING_BOX_BIN` 指定，默认 `/root/.local/bin/sing-box`。吞吐与稳定性脚本的结果保存在 `${TMPDIR:-/tmp}/cfqt-e2e/`。
 
-### 版本与说明
+## 版本信息
 
-- 项目发布版本：`0.1.0`，由 [VERSION](VERSION) 管理，用于发布标签和产物命名。
-- Cloudflare connector 上报版本：`2026.11.2`，在 [connection_options_runtime.go](internal/cftunnel/runtime/connection_options_runtime.go) 中定义；本次对齐 [cloudflared 2026.11.2](https://github.com/cloudflare/cloudflared/releases/tag/2026.11.2)。
-- 发布说明：[RELEASE_NOTES.md](RELEASE_NOTES.md)
+项目发布版本由 [VERSION](VERSION) 管理，当前为 `0.1.0`；向 Cloudflare 上报的 connector 版本为 `2026.11.2`，定义在 [connection_options_runtime.go](internal/cftunnel/runtime/connection_options_runtime.go)。二者分别用于项目发布和 connector 标识。
 
-这两个版本独立维护。上报版本用于向 Cloudflare 标识 connector；调整它只更新版本标识，不代表已合入对应官方版本的全部功能或修复。上游协议代码、运行时和依赖的升级需要单独审查与验证。
-
-当前已同步 QUIC 协议头完整读取、请求体关闭、注册错误与重试策略、能力声明清理、Quick Tunnel API 响应上限，以及 HTTP/2 并发流设置修复。QUIC 上传会按 `Content-Length` / chunked 元数据恢复请求正文。
-
-工具链基线：Go `1.27.4`；使用标准 quic-go `0.59.1`、`golang.org/x/net` `0.62.0` 和 `golang.org/x/crypto` `0.59.0`。本项目仍只支持显式选择 `http2` / `quic`，未引入自动协议回退或 Quick Tunnel 邮箱认证。
-
----
-
-## 已知限制
-
-- Quick Tunnel 创建可能被 `api.trycloudflare.com` 限流（如 `429` / `1015`），请稍后重试。
-- Quick Tunnel API 创建响应上限为 `1 MiB`；这不限制隧道内的上传或下载大小。
-- 新 `trycloudflare.com` hostname 可能有短暂 DNS / edge 收敛窗口；大流量前建议先用小请求预热。
-- 不实现 Cloudflare 账号登录；只用 CLI 或配置文件。
-- Token 模式**不**拉取远端 ingress；本地 `target` / `routes` 才是转发真相。
-- 默认 `4` 条 HA connection；每条独立连 edge。瞬时故障（如 `EDUPCONN`、edge 断开）会换 edge 并退避重连，进程一般不退出，Quick Tunnel 域名也不会因此更换。
-- 可重试故障在单条连接**连续**重连超过上限（默认 5 次）后退出，交给 systemd 等外部管理重启；注册时若服务端明确返回不可重试错误（如凭证被拒绝），则直接退出并保留原因。可重试注册错误会遵守服务端给出的最小等待时间。
-- Edge 地址发现在运行时内部自动完成，无需手动配置。
+具体功能与修复记录见 [RELEASE_NOTES.md](RELEASE_NOTES.md)，依赖版本见 [go.mod](go.mod)。

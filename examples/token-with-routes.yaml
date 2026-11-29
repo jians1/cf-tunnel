@@ -3,16 +3,14 @@
 # 前提：
 #   1. 在 Cloudflare Zero Trust 创建 remote-managed tunnel，拿到 token
 #   2. 把公网 hostname 指到该 tunnel
-#   3. 本地 target / routes 决定转发（不会下载远端 ingress）
+#   3. 在本文件中配置 target / routes，决定本地转发
 #
 # 运行：
 #   chmod 600 ./examples/token-with-routes.yaml   # token 在文件中时建议收紧权限
 #   ./cf-tunnel --config=./examples/token-with-routes.yaml
 #
-# 也可改用环境变量，省略 tunnel_token 字段：
-#   export CF_TUNNEL_TOKEN='...'
-#   （注意：使用 --config 且文件内有 cf_tunnel 时，会整块替换 CLI 单隧道字段；
-#    此时请把 token 写在本文件的 tunnel_token，或自行调整配置结构。）
+# 本文件的 cf_tunnel 会整块替换 CLI 隧道参数，请在下方填写 tunnel_token。
+# 使用环境变量 CF_TUNNEL_TOKEN 的纯 CLI 示例见 README。
 
 log_level: info
 log_format: text
