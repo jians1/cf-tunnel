@@ -53,10 +53,10 @@ func NewRuntimeHTTP2Connection(
 }
 
 func (c *RuntimeHTTP2Connection) Serve(ctx context.Context) error {
-	go func() {
-		<-ctx.Done()
-		c.close()
-	}()
+	// Retried connections share the tunnel context. Detach cancellation when
+	// this connection exits so it does not retain the connection and proxy.
+	stopClose := context.AfterFunc(ctx, c.close)
+	defer stopClose()
 	c.server.ServeConn(c.conn, &http2.ServeConnOpts{
 		Context: ctx,
 		Handler: c,

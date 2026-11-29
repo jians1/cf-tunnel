@@ -102,7 +102,7 @@ func NewInstanceWithRuntimeOptions(session Session, logger *slog.Logger, options
 			options.QUIC.DialConfig = dialConfig
 		}
 		instance.QUICDialConfig = options.QUIC.DialConfig
-		quicRuntime, err := NewQUICRuntimeWithOptions(session, logger, options.QUIC)
+		quicRuntime, err := newQUICRuntimeWithPrepared(prepared, binding, logger, options.QUIC)
 		if err != nil {
 			return nil, fmt.Errorf("build quic runtime: %w", err)
 		}

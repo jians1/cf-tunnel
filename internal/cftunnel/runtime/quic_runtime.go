@@ -49,16 +49,26 @@ func NewQUICRuntime(session Session, logger *slog.Logger) (*QUICRuntime, error) 
 }
 
 func NewQUICRuntimeWithOptions(session Session, logger *slog.Logger, options QUICRuntimeOptions) (*QUICRuntime, error) {
-	if options.DialConfig != nil {
-		return newQUICRuntimeWithEdgeDialConfig(session, logger, options)
+	if options.DialConfig == nil {
+		return nil, errMissingQUICDialConfig
 	}
-	return nil, errMissingQUICDialConfig
+	prepared, err := PrepareRuntime(session)
+	if err != nil {
+		return nil, err
+	}
+	binding, err := NewUpstreamAdapter().Bind(session)
+	if err != nil {
+		return nil, err
+	}
+	return newQUICRuntimeWithPrepared(prepared, binding, logger, options)
 }
 
-func newQUICRuntimeWithEdgeDialConfig(session Session, logger *slog.Logger, options QUICRuntimeOptions) (*QUICRuntime, error) {
+// The instance already owns a prepared origin proxy and credential binding.
+// Reuse them instead of creating a second set of routes and connection pools.
+func newQUICRuntimeWithPrepared(prepared *PreparedRuntime, binding *UpstreamBinding, logger *slog.Logger, options QUICRuntimeOptions) (*QUICRuntime, error) {
 	dialConfig := options.DialConfig
 	if dialConfig == nil {
-		return nil, fmt.Errorf("nil quic dial config")
+		return nil, errMissingQUICDialConfig
 	}
 	if options.ConnectedFuse == nil {
 		options.ConnectedFuse = noopConnectedFuse{}
@@ -66,11 +76,7 @@ func newQUICRuntimeWithEdgeDialConfig(session Session, logger *slog.Logger, opti
 
 	log := newZeroLoggerFromSlog(logger)
 	ctx := context.Background()
-	prepared, err := PrepareRuntime(session)
-	if err != nil {
-		return nil, err
-	}
-	orchestrator, err := NewUpstreamOrchestrator(NewUpstreamOriginProxy(prepared.OriginProxy), session)
+	orchestrator, err := NewUpstreamOrchestrator(NewUpstreamOriginProxy(prepared.OriginProxy), prepared.Session)
 	if err != nil {
 		return nil, err
 	}
@@ -110,11 +116,6 @@ func newQUICRuntimeWithEdgeDialConfig(session Session, logger *slog.Logger, opti
 	if err != nil {
 		_ = conn.CloseWithError(0, "")
 		return nil, fmt.Errorf("build quic connection options: %w", err)
-	}
-	binding, err := NewUpstreamAdapter().Bind(session)
-	if err != nil {
-		_ = conn.CloseWithError(0, "")
-		return nil, err
 	}
 	controlStreamHandler := NewControlStream(runtimeControlStreamOptions{
 		ConnectedFuse:      options.ConnectedFuse,

@@ -1,8 +1,13 @@
 package runtime
 
 import (
+	"context"
+	"crypto/tls"
 	"strings"
 	"testing"
+	"time"
+
+	quic "github.com/quic-go/quic-go"
 )
 
 func TestNewInstanceWithDialAddress(t *testing.T) {
@@ -64,5 +69,51 @@ func TestNewInstanceQUICRuntimeUsesDialConfig(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "parse quic dial address") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestNewInstanceQUICReusesPreparedResources(t *testing.T) {
+	t.Parallel()
+	tlsConfig, err := generateQUICServerTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := quic.ListenAddr("127.0.0.1:0", tlsConfig, newQUICConfig(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	instance, err := NewInstanceWithRuntimeOptions(testSession(t, "quic"), nil, InstanceOptions{
+		QUIC: QUICRuntimeOptions{DialConfig: &QUICDialConfig{
+			Address: listener.Addr().String(),
+			Timeout: 5 * time.Second,
+			TLSConfig: &tls.Config{
+				InsecureSkipVerify: true, // Ephemeral localhost test certificate.
+				NextProtos:         []string{edgeALPNQUIC},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.QUICRuntime.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	edge, err := listener.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer edge.CloseWithError(0, "")
+	connection := instance.QUICRuntime.tunnelConn.(*RuntimeQUICConnection)
+	proxy, err := connection.orchestrator.GetOriginProxy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proxy.(*UpstreamOriginProxy).handler != instance.Prepared.OriginProxy {
+		t.Error("QUIC allocated a second origin proxy and transport pool")
+	}
+	control := connection.controlStreamHandler.(*runtimeControlStream)
+	if control.tunnelProperties != instance.UpstreamBinding.TunnelProperties {
+		t.Error("QUIC allocated a second credential binding")
 	}
 }

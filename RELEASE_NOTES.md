@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Release HTTP/2 cancellation callbacks when connections finish, avoiding a waiting goroutine and retained runtime objects for every reconnect.
+- Reuse 32 KiB copy buffers across HTTP responses and WebSocket forwarding; add an isolated HTTP response allocation benchmark.
+- Reuse the prepared origin proxy, routing tables, and credential binding when constructing each QUIC runtime instead of building them twice.
 - Update the connector version reported to Cloudflare from `2026.7.3` to `2026.11.2`, matching the [upstream release](https://github.com/cloudflare/cloudflared/releases/tag/2026.11.2).
 - Read the full two-byte QUIC protocol version before decoding request metadata, including fragmented stream reads.
 - Cancel pending QUIC reads when request bodies close while keeping the response writable. Restore HTTP upload framing from Content-Length and chunked metadata so the reverse proxy forwards request bodies correctly.

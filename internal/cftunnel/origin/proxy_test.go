@@ -485,14 +485,14 @@ func TestNewTransportUsesConnectionPoolDefaults(t *testing.T) {
 	}
 }
 
-func TestWebsocketCopyBufferPoolProvidesExpectedBuffer(t *testing.T) {
+func TestProxyCopyBufferPoolProvidesExpectedBuffer(t *testing.T) {
 	t.Parallel()
 
-	buf := getWebsocketCopyBuffer()
-	if len(buf) != websocketCopyBufferSize {
+	buf := getProxyCopyBuffer()
+	if len(buf) != proxyCopyBufferSize {
 		t.Fatalf("unexpected copy buffer size: %d", len(buf))
 	}
-	putWebsocketCopyBuffer(buf)
+	putProxyCopyBuffer(buf)
 }
 
 func TestCopyAndCloseCopiesWithBufferPool(t *testing.T) {

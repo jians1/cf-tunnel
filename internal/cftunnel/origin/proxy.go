@@ -15,13 +15,20 @@ import (
 	"github.com/jians1/cf-tunnel/internal/cftunnel/protocol"
 )
 
-const websocketCopyBufferSize = 32 * 1024
+const proxyCopyBufferSize = 32 * 1024
 
-var websocketCopyBufferPool = sync.Pool{
+var copyBufferPool = sync.Pool{
 	New: func() any {
-		return make([]byte, websocketCopyBufferSize)
+		return make([]byte, proxyCopyBufferSize)
 	},
 }
+
+// HTTP responses and WebSocket copies borrow buffers only while copying.
+// sync.Pool can release unused buffers during garbage collection.
+type proxyCopyBufferPool struct{}
+
+func (proxyCopyBufferPool) Get() []byte  { return getProxyCopyBuffer() }
+func (proxyCopyBufferPool) Put(b []byte) { putProxyCopyBuffer(b) }
 
 type Proxy struct {
 	target    Target
@@ -40,8 +47,9 @@ func NewProxy(target Target) *Proxy {
 		target:    target,
 		transport: transport,
 		proxy: &httputil.ReverseProxy{
-			Rewrite:   rewrite,
-			Transport: transport,
+			Rewrite:    rewrite,
+			Transport:  transport,
+			BufferPool: proxyCopyBufferPool{},
 		},
 	}
 }
@@ -264,21 +272,21 @@ func closeWriteOrClose(dst io.WriteCloser) error {
 }
 
 func copyWithWebsocketBuffer(dst io.Writer, src io.Reader) (int64, error) {
-	buf := getWebsocketCopyBuffer()
+	buf := getProxyCopyBuffer()
 	n, err := io.CopyBuffer(dst, src, buf)
-	putWebsocketCopyBuffer(buf)
+	putProxyCopyBuffer(buf)
 	return n, err
 }
 
-func getWebsocketCopyBuffer() []byte {
-	return websocketCopyBufferPool.Get().([]byte)
+func getProxyCopyBuffer() []byte {
+	return copyBufferPool.Get().([]byte)
 }
 
-func putWebsocketCopyBuffer(buf []byte) {
-	if len(buf) != websocketCopyBufferSize {
+func putProxyCopyBuffer(buf []byte) {
+	if cap(buf) != proxyCopyBufferSize {
 		return
 	}
-	websocketCopyBufferPool.Put(buf)
+	copyBufferPool.Put(buf[:proxyCopyBufferSize])
 }
 
 func newTransport(target Target) *http.Transport {

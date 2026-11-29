@@ -523,6 +523,14 @@ dist/cf-tunnel-0.1.0-linux-amd64.manifest.txt
 
 项目当前不提供 Docker 镜像。
 
+HTTP 响应复制的分配基准（1 KiB / 256 KiB 响应）：
+
+```bash
+go test ./internal/cftunnel/origin -run '^$' -bench BenchmarkProxyHTTPResponseCopy -benchmem -count=3
+```
+
+该基准使用内存中的源站响应，便于比较缓冲区复用带来的 `B/op` 变化；结果不代表隧道网络吞吐或进程 RSS。缓冲池按需分配，并允许 GC 回收闲置缓冲区。
+
 ### 端到端脚本（可选）
 
 回源 Host / 转发头烟测（真实 Quick Tunnel，无需 `sing-box`）：
